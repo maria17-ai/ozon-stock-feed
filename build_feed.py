@@ -19,7 +19,8 @@ SOURCE_FILE = WORK_DIR / "supplier.yml"
 OUTPUT_FILE = PUBLIC_DIR / "ozon_stock_moscow.yml"
 XML_OUTPUT_FILE = PUBLIC_DIR / "ozon_stock_moscow.xml"
 OZON_ARTICLES_FILE = Path("ozon_articles.txt")
-MARKUP_RATE = Decimal("0.18")
+SALE_MARKUP_RATE = Decimal("0.25")
+STANDARD_MARKUP_RATE = Decimal("0.15")
 MIN_MARKUP = Decimal("300")
 FULFILMENT_COST = Decimal("246.20")
 NET_REVENUE_RATE = Decimal("0.47")
@@ -38,7 +39,7 @@ def download_source():
 
 def extract_supplier_data():
     offers = {}
-    dealer_prices = {}
+    sale_prices = {}
     standard_prices = {}
     for _, element in ET.iterparse(SOURCE_FILE, events=("end",)):
         if element.tag != "offer":
@@ -46,7 +47,7 @@ def extract_supplier_data():
 
         article = ""
         quantity = 0
-        dealer_price_text = ""
+        sale_price_text = ""
         standard_price_text = ""
         for child in element:
             if child.tag == "param" and child.attrib.get("name") == "articul":
@@ -56,25 +57,25 @@ def extract_supplier_data():
                     quantity = max(0, int(float((child.text or "0").strip())))
                 except ValueError:
                     quantity = 0
-            elif child.tag == "dealer_price":
-                dealer_price_text = (child.text or "").strip()
+            elif child.tag == "sale_price":
+                sale_price_text = (child.text or "").strip()
             elif child.tag == "price":
                 standard_price_text = (child.text or "").strip()
 
         if article:
             offers[article] = quantity
             for target, price_text in (
-                (dealer_prices, dealer_price_text),
+                (sale_prices, sale_price_text),
                 (standard_prices, standard_price_text),
             ):
                 try:
                     price = Decimal(price_text)
                 except InvalidOperation:
                     continue
-                if price > 0:
+                if price.is_finite() and price > 0:
                     target[article] = price
         element.clear()
-    return offers, dealer_prices, standard_prices
+    return offers, sale_prices, standard_prices
 
 
 def extract_offers():
@@ -83,11 +84,11 @@ def extract_offers():
     return offers
 
 
-def ozon_price(dealer_price):
+def ozon_price(base_price, markup_rate):
     """Calculate the Ozon FBS price and round it up to the nearest 10 rubles."""
-    dealer_price = Decimal(dealer_price)
-    markup = max(dealer_price * MARKUP_RATE, MIN_MARKUP)
-    raw_price = (dealer_price + markup + FULFILMENT_COST) / NET_REVENUE_RATE
+    base_price = Decimal(base_price)
+    markup = max(base_price * markup_rate, MIN_MARKUP)
+    raw_price = (base_price + markup + FULFILMENT_COST) / NET_REVENUE_RATE
     return int(
         (raw_price / PRICE_STEP).quantize(
             Decimal("1"), rounding=ROUND_CEILING
@@ -117,7 +118,7 @@ def supplier_article_from_ozon(ozon_article):
     return ozon_article
 
 
-def write_feed(offers, dealer_prices=None):
+def write_feed(offers, sale_prices, standard_prices):
     PUBLIC_DIR.mkdir(exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     root = ET.Element("yml_catalog", {"date": timestamp})
@@ -129,7 +130,6 @@ def write_feed(offers, dealer_prices=None):
     matched = 0
     zeroed = 0
     priced = 0
-    dealer_prices = dealer_prices or {}
     for ozon_article in ozon_articles:
         supplier_article = supplier_article_from_ozon(ozon_article)
         if supplier_article in offers:
@@ -140,10 +140,14 @@ def write_feed(offers, dealer_prices=None):
             quantity = 0
             zeroed += 1
         offer = ET.SubElement(offers_element, "offer", {"id": ozon_article})
-        if supplier_article in dealer_prices:
-            ET.SubElement(offer, "price").text = str(
-                ozon_price(dealer_prices[supplier_article])
-            )
+        if supplier_article in sale_prices:
+            price = ozon_price(sale_prices[supplier_article], SALE_MARKUP_RATE)
+        elif supplier_article in standard_prices:
+            price = ozon_price(standard_prices[supplier_article], STANDARD_MARKUP_RATE)
+        else:
+            price = None
+        if price is not None:
+            ET.SubElement(offer, "price").text = str(price)
             priced += 1
         outlets = ET.SubElement(offer, "outlets")
         ET.SubElement(
@@ -172,8 +176,8 @@ def write_feed(offers, dealer_prices=None):
 
 if __name__ == "__main__":
     download_source()
-    supplier_offers, dealer_prices, standard_prices = extract_supplier_data()
-    write_feed(supplier_offers, dealer_prices)
+    supplier_offers, sale_prices, standard_prices = extract_supplier_data()
+    write_feed(supplier_offers, sale_prices, standard_prices)
 
     # Build the Yandex Kit feed from the same downloaded supplier snapshot.
     from build_kit_feed import write_feed as write_kit_feed
