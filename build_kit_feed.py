@@ -2,7 +2,7 @@
 """Publish Yandex Kit stock for every product linked to this YML feed."""
 
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import shutil
 import xml.etree.ElementTree as ET
@@ -17,8 +17,9 @@ VLADIVOSTOK_OUTPUT_FILE = PUBLIC_DIR / "yandex_kit_stock_vladivostok.yml"
 VLADIVOSTOK_XML_OUTPUT_FILE = PUBLIC_DIR / "yandex_kit_stock_vladivostok.xml"
 NINO_OUTPUT_FILE = PUBLIC_DIR / "yandex_kit_stock_nino.yml"
 NINO_XML_OUTPUT_FILE = PUBLIC_DIR / "yandex_kit_stock_nino.xml"
-PRICE_RATE = Decimal("0.18")
-MIN_MARKUP = Decimal("450")
+SALE_PRICE_RATE = Decimal("0.18")
+STANDARD_PRICE_RATE = Decimal("0.15")
+MIN_MARKUP = Decimal("300")
 VLADIVOSTOK_MIN_SUPPLIER_PRICE = Decimal("10000")
 MOSCOW_KIT_LOCATION = "Основной склад"
 VLADIVOSTOK_SUPPLIER_LOCATION = "Владивосток"
@@ -62,29 +63,6 @@ def supplier_article_from_kit(kit_article):
     return kit_article
 
 
-def extract_supplier_prices():
-    prices = {}
-    for _, element in ET.iterparse(build_feed.SOURCE_FILE, events=("end",)):
-        if element.tag != "offer":
-            continue
-        article = ""
-        price_text = ""
-        for child in element:
-            if child.tag == "param" and child.attrib.get("name") == "articul":
-                article = (child.text or "").strip()
-            elif child.tag == "price":
-                price_text = (child.text or "").strip()
-        if article and price_text:
-            try:
-                price = Decimal(price_text)
-            except InvalidOperation:
-                price = Decimal("0")
-            if price > 0:
-                prices[article] = price
-        element.clear()
-    return prices
-
-
 def extract_supplier_vladivostok_stock():
     """Read Vladivostok stock from the same supplier snapshot as Moscow."""
     stock = {}
@@ -110,8 +88,8 @@ def extract_supplier_vladivostok_stock():
     return stock
 
 
-def kit_price(supplier_price):
-    markup = max(supplier_price * PRICE_RATE, MIN_MARKUP)
+def kit_price(supplier_price, markup_rate):
+    markup = max(supplier_price * markup_rate, MIN_MARKUP)
     return int(
         (supplier_price + markup).quantize(
             Decimal("1"), rounding=ROUND_HALF_UP
@@ -143,8 +121,9 @@ def write_feed(supplier_offers, supplier_prices=None):
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     kit_articles = load_kit_articles()
     fallback_prices = load_fallback_prices()
+    _, sale_prices, standard_prices = build_feed.extract_supplier_data()
     if supplier_prices is None:
-        supplier_prices = extract_supplier_prices()
+        supplier_prices = standard_prices
     matched = 0
     zeroed = 0
     positive = 0
@@ -164,8 +143,12 @@ def write_feed(supplier_offers, supplier_prices=None):
         if moscow_quantity > 0:
             positive += 1
         price_text = None
-        if supplier_article in supplier_prices:
-            price = kit_price(supplier_prices[supplier_article])
+        if supplier_article in sale_prices:
+            price = kit_price(sale_prices[supplier_article], SALE_PRICE_RATE)
+            price_text = str(price)
+            priced += 1
+        elif supplier_article in supplier_prices:
+            price = kit_price(supplier_prices[supplier_article], STANDARD_PRICE_RATE)
             price_text = str(price)
             priced += 1
         elif kit_article in fallback_prices:
@@ -192,7 +175,7 @@ def write_feed(supplier_offers, supplier_prices=None):
   <li><a href=\"ozon_stock_moscow.xml\">Ozon — склад Москва</a></li>
   <li><a href=\"yandex_kit_stock.xml\">Яндекс Кит — Основной склад</a></li>
 </ul>
-<p>Яндекс Кит: товаров {len(kit_articles)}; найдено у поставщика {matched}; отсутствует у поставщика и обнулено на Основном складе {zeroed}; в Основной склад передаётся остаток поставщика Москва без ограничения по цене; обновлено цен с наценкой 18%, но не менее 450 ₽: {priced}; сохранено цен из выгрузки Кита: {fallback_priced}; положительный остаток {positive}.</p>
+<p>Яндекс Кит: товаров {len(kit_articles)}; найдено у поставщика {matched}; отсутствует у поставщика и обнулено на Основном складе {zeroed}; в Основной склад передаётся остаток поставщика Москва без ограничения по цене; обновлено цен с наценкой 18% от акционной или 15% от обычной цены, но не менее 300 ₽: {priced}; сохранено цен из выгрузки Кита: {fallback_priced}; положительный остаток {positive}.</p>
 </body></html>
 """
     (PUBLIC_DIR / "index.html").write_text(index, encoding="utf-8")
