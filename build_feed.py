@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download the supplier feed and publish Ozon prices and Moscow stock."""
+"""Download the supplier feed and publish Ozon prices and Vladivostok stock."""
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
@@ -13,16 +13,18 @@ SOURCE_URL = (
     "94b6972bed7678c64bcd7de77f25d2b8e2810218/export.yml"
 )
 WAREHOUSE_NAME = "Москва"
+OZON_SUPPLIER_LOCATION = "Владивосток"
+OZON_WAREHOUSE_NAME = "2"
 WORK_DIR = Path(".work")
 PUBLIC_DIR = Path("public")
 SOURCE_FILE = WORK_DIR / "supplier.yml"
 OUTPUT_FILE = PUBLIC_DIR / "ozon_stock_moscow.yml"
 XML_OUTPUT_FILE = PUBLIC_DIR / "ozon_stock_moscow.xml"
 OZON_ARTICLES_FILE = Path("ozon_articles.txt")
-SALE_MARKUP_RATE = Decimal("0.25")
-STANDARD_MARKUP_RATE = Decimal("0.15")
-MIN_MARKUP = Decimal("300")
-FULFILMENT_COST = Decimal("246.20")
+SALE_MARKUP_RATE = Decimal("0.30")
+STANDARD_MARKUP_RATE = Decimal("0.25")
+MIN_MARKUP = Decimal("400")
+FULFILMENT_COST = Decimal("546.20")
 NET_REVENUE_RATE = Decimal("0.47")
 PRICE_STEP = Decimal("10")
 
@@ -37,10 +39,11 @@ def download_source():
         SOURCE_FILE.write_bytes(response.read())
 
 
-def extract_supplier_data():
+def extract_supplier_data(location=WAREHOUSE_NAME, *, require_location=False):
     offers = {}
     sale_prices = {}
     standard_prices = {}
+    location_found = False
     for _, element in ET.iterparse(SOURCE_FILE, events=("end",)):
         if element.tag != "offer":
             continue
@@ -52,10 +55,11 @@ def extract_supplier_data():
         for child in element:
             if child.tag == "param" and child.attrib.get("name") == "articul":
                 article = (child.text or "").strip()
-            elif child.tag == "quantity" and child.attrib.get("location") == WAREHOUSE_NAME:
+            elif child.tag == "quantity" and child.attrib.get("location") == location:
                 try:
                     quantity = max(0, int(float((child.text or "0").strip())))
-                except ValueError:
+                    location_found = True
+                except (ValueError, OverflowError):
                     quantity = 0
             elif child.tag == "sale_price":
                 sale_price_text = (child.text or "").strip()
@@ -75,6 +79,8 @@ def extract_supplier_data():
                 if price.is_finite() and price > 0:
                     target[article] = price
         element.clear()
+    if require_location and not location_found:
+        raise ValueError(f"No stock data for {location!r}; refusing to publish zero stocks")
     return offers, sale_prices, standard_prices
 
 
@@ -136,7 +142,7 @@ def write_feed(offers, sale_prices, standard_prices):
             quantity = offers[supplier_article]
             matched += 1
         else:
-            # Explicit zero applies only to the Moscow outlet in this offer.
+            # Explicit zero applies only to Ozon warehouse 2.
             quantity = 0
             zeroed += 1
         offer = ET.SubElement(offers_element, "offer", {"id": ozon_article})
@@ -153,7 +159,7 @@ def write_feed(offers, sale_prices, standard_prices):
         ET.SubElement(
             outlets,
             "outlet",
-            {"instock": str(quantity), "warehouse_name": WAREHOUSE_NAME},
+            {"instock": str(quantity), "warehouse_name": OZON_WAREHOUSE_NAME},
         )
 
     ET.indent(root, space="  ")
@@ -176,10 +182,12 @@ def write_feed(offers, sale_prices, standard_prices):
 
 if __name__ == "__main__":
     download_source()
-    supplier_offers, sale_prices, standard_prices = extract_supplier_data()
-    write_feed(supplier_offers, sale_prices, standard_prices)
+    ozon_offers, sale_prices, standard_prices = extract_supplier_data(
+        OZON_SUPPLIER_LOCATION, require_location=True
+    )
+    write_feed(ozon_offers, sale_prices, standard_prices)
 
     # Build the Yandex Kit feed from the same downloaded supplier snapshot.
     from build_kit_feed import write_feed as write_kit_feed
 
-    write_kit_feed(supplier_offers, standard_prices)
+    write_kit_feed(extract_offers(), standard_prices)
