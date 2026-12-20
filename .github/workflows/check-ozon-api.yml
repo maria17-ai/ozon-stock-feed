@@ -35,7 +35,7 @@ jobs:
           offers=sorted(set(mapping.values()))
           if len(offers)!=44 or not all(isinstance(v,str) and v.isdigit() for v in offers):
               raise SystemExit('Invalid approved mapping')
-          allowed={'/v2/warehouse/list','/v3/product/info/list','/v2/product/info/stocks-by-warehouse/fbs','/v3/posting/fbs/list'}
+          allowed={'/v2/warehouse/list','/v3/product/info/list','/v3/product/list','/v2/product/info/stocks-by-warehouse/fbs','/v3/posting/fbs/list'}
           def api(path, body):
               if path not in allowed: raise ValueError('Non-read method not allowed')
               req=Request('https://api-seller.ozon.ru'+path,data=json.dumps(body).encode(),headers={'Client-Id':client,'Api-Key':key,'Content-Type':'application/json'},method='POST')
@@ -88,9 +88,32 @@ jobs:
               data=api('/v3/product/info/list',{'offer_id':offers})
               items=rows(data,'items','products')
               if items is None: raise ValueError('Unexpected product schema')
+              print('Product info returned rows:',len(items),flush=True)
+              if items: print('Product info row fields:',sorted(items[0]),flush=True)
               found={str(p.get('offer_id')) for p in items} & set(offers)
-              print('Approved Ozon offers found:',len(found), 'of',len(offers),flush=True)
-              if found!=set(offers): raise ValueError('Approved Ozon offer missing')
+              print('Approved Ozon offers found exactly:',len(found),'of',len(offers),flush=True)
+              if found!=set(offers):
+                  variants=sorted({v for o in offers for v in (o,'"'+o+'"',"'"+o+"'",str(int(o)), '"'+str(int(o))+'"', "'"+o)})
+                  data=api('/v3/product/list',{'filter':{'offer_id':variants,'visibility':'ALL'},'limit':1000,'last_id':''})
+                  items=rows(data,'items','products')
+                  if items is None: raise ValueError('Unexpected product list schema')
+                  print('Product list variant matches:',len(items),flush=True)
+                  if items: print('Product list row fields:',sorted(items[0]),flush=True)
+                  actual={str(p.get('offer_id','')) for p in items}
+                  resolved={o:{r for r in actual if r.strip().strip('\"\'')==o} for o in offers}
+                  exact={o for o in offers if o in actual}
+                  unique={o:next(iter(v)) for o,v in resolved.items() if len(v)==1}
+                  print('Exact product list matches:',len(exact),flush=True)
+                  print('Unique quote-normalized matches:',len(unique),flush=True)
+                  print('Matches after stripping leading zeroes:',sum(any(r.strip().strip('\"\'').isdigit() and int(r.strip().strip('\"\''))==int(o) for r in actual) for o in offers),flush=True)
+                  if len(unique)!=len(offers):
+                      sample=api('/v3/product/list',{'filter':{'visibility':'ALL'},'limit':100,'last_id':''})
+                      sample_rows=rows(sample,'items','products') or []
+                      print('Unfiltered product sample count:',len(sample_rows),flush=True)
+                      print('Sample rows containing quote characters:',sum('"' in str(p.get('offer_id','')) or "'" in str(p.get('offer_id','')) for p in sample_rows),flush=True)
+                      raise ValueError('Approved Ozon offer missing; review required')
+                  offers=sorted(unique.values())
+                  print('Unique Ozon identifiers resolved safely:',len(offers),flush=True)
               stage='stocks'
               cursor=''
               records=[]
