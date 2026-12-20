@@ -16,8 +16,9 @@ jobs:
     env:
       MAIL_USER: ${{ secrets.MAIL_USER }}
       MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+      MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
     steps:
-      - name: Verify mailbox and supplier Excel attachment
+      - name: Verify forwarded supplier Excel attachment
         shell: bash
         run: |
           python3 - <<'PY'
@@ -33,8 +34,12 @@ jobs:
           MAX_BYTES = 50 * 1024 * 1024
           user = os.environ.get('MAIL_USER')
           password = os.environ.get('MAIL_APP_PASSWORD')
-          if not user or not password:
-              raise SystemExit('Missing MAIL_USER or MAIL_APP_PASSWORD secret')
+          forwarder = os.environ.get('MAIL_FORWARD_FROM', '').strip().lower()
+          if not user or not password or not forwarder:
+              raise SystemExit('Missing required mail secret')
+          if not re.fullmatch(r'[a-z0-9._+%-]+@[a-z0-9.-]+', forwarder):
+              raise SystemExit('Invalid forwarder address')
+          allowed = {SENDER, forwarder}
           stage = 'connect'
           try:
               with imaplib.IMAP4_SSL('imap.mail.ru', 993, ssl_context=ssl.create_default_context(), timeout=45) as mail:
@@ -47,7 +52,6 @@ jobs:
                   except imaplib.IMAP4.error:
                       status = 'NO'
                   if status != 'OK':
-                      print('EXAMINE unavailable; using SELECT without write commands', flush=True)
                       stage = 'open inbox (SELECT)'
                       try:
                           status, count = mail.select('INBOX')
@@ -59,36 +63,38 @@ jobs:
                   if status != 'OK':
                       raise SystemExit('Cannot open inbox')
                   print('Inbox opened OK', flush=True)
-                  if count and count[0] == b'0':
-                      print('Connected; inbox is empty', flush=True)
-                      raise SystemExit(0)
-                  stage = 'search sender'
-                  status, data = mail.uid('SEARCH', None, 'FROM', '"' + SENDER + '"')
-                  if status != 'OK':
-                      raise SystemExit('Supplier search failed')
-                  ids = data[0].split()
+                  stage = 'search senders'
+                  ids = set()
+                  for sender in allowed:
+                      status, data = mail.uid('SEARCH', None, 'FROM', '"' + sender + '"')
+                      if status != 'OK':
+                          raise SystemExit('Sender search failed')
+                      ids.update((data[0] or b'').split())
+                  print(f'Matched sender messages: {len(ids)}', flush=True)
                   if not ids:
-                      print('Connected; no messages from supplier yet')
-                      raise SystemExit(0)
-                  for uid in reversed(ids[-10:]):
+                      raise SystemExit('No matching messages yet')
+                  stage = 'inspect attachments'
+                  for uid in sorted(ids, key=int, reverse=True)[:20]:
                       status, sizes = mail.uid('FETCH', uid, '(RFC822.SIZE)')
                       if status != 'OK':
-                          raise SystemExit('Cannot inspect message size')
+                          continue
                       size = re.search(rb'RFC822.SIZE (\d+)', b' '.join(x for x in sizes if isinstance(x, bytes)))
                       if not size or int(size.group(1)) > MAX_BYTES:
                           continue
                       status, parts = mail.uid('FETCH', uid, '(BODY.PEEK[])')
                       if status != 'OK':
-                          raise SystemExit('Cannot read supplier message')
+                          continue
                       raw = next((x[1] for x in parts if isinstance(x, tuple)), None)
                       if not raw:
                           continue
                       msg = email.message_from_bytes(raw, policy=policy.default)
-                      if parseaddr(str(msg.get('From', '')))[1].lower() != SENDER:
+                      if parseaddr(str(msg.get('From', '')))[1].lower() not in allowed:
                           continue
-                      for part in msg.iter_attachments():
-                          filename = (part.get_filename() or '').lower()
-                          if not filename.endswith(('.xls', '.xlsx')):
+                      if 'бланк заказа' not in str(msg.get('Subject', '')).casefold():
+                          continue
+                      for part in msg.walk():
+                          filename = (part.get_filename() or '').casefold()
+                          if 'бланк заказа' not in filename or not filename.endswith(('.xls', '.xlsx')):
                               continue
                           payload = part.get_payload(decode=True)
                           if not payload:
@@ -96,9 +102,9 @@ jobs:
                           is_xls = filename.endswith('.xls') and payload.startswith(bytes.fromhex('D0CF11E0A1B11AE1'))
                           is_xlsx = filename.endswith('.xlsx') and payload.startswith(b'PK\x03\x04')
                           if is_xls or is_xlsx:
-                              print('Supplier Excel attachment received; file signature OK')
+                              print('Supplier order-form Excel received; file signature OK', flush=True)
                               raise SystemExit(0)
-                  print('Connected; no valid Excel attachment found in recent supplier messages')
+                  raise SystemExit('No valid order-form Excel found in matched messages')
           except (imaplib.IMAP4.error, OSError, ssl.SSLError) as exc:
               raise SystemExit(f'Mail error at {stage}: {type(exc).__name__}')
           PY
