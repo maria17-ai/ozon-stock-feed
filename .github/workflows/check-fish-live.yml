@@ -1,0 +1,25 @@
+name: Check guarded fish sync (dry run)
+on:
+  push:
+    branches: [fish-mail-test]
+    paths: ['.github/workflows/check-fish-live.yml', 'fish_live.py', 'fish_sync_state.json']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    env:
+      MAIL_USER: ${{ secrets.MAIL_USER }}
+      MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+      MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
+      FISH_ARTICLE_MAP: ${{ secrets.FISH_ARTICLE_MAP }}
+      OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
+      OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install xlrd openpyxl
+      - run: python fish_live.py
