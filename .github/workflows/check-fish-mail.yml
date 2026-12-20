@@ -1,0 +1,83 @@
+name: Check fish supplier mail (read only)
+
+on:
+  push:
+    branches: [fish-mail-test]
+    paths:
+      - '.github/workflows/check-fish-mail.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check-mail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MAIL_USER: ${{ secrets.MAIL_USER }}
+      MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+    steps:
+      - name: Verify mailbox and supplier Excel attachment
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import email
+          import imaplib
+          import os
+          import re
+          import ssl
+          from email import policy
+          from email.utils import parseaddr
+
+          SENDER = 'opt@fish-sport.ru'
+          MAX_BYTES = 50 * 1024 * 1024
+          user = os.environ.get('MAIL_USER')
+          password = os.environ.get('MAIL_APP_PASSWORD')
+          if not user or not password:
+              raise SystemExit('Missing MAIL_USER or MAIL_APP_PASSWORD secret')
+          try:
+              with imaplib.IMAP4_SSL('imap.mail.ru', 993, ssl_context=ssl.create_default_context(), timeout=45) as mail:
+                  mail.login(user, password)
+                  print('IMAP login OK')
+                  status, _ = mail.select('INBOX', readonly=True)
+                  if status != 'OK':
+                      raise SystemExit('Cannot open inbox read-only')
+                  status, data = mail.uid('SEARCH', None, 'FROM', '"' + SENDER + '"')
+                  if status != 'OK':
+                      raise SystemExit('Supplier search failed')
+                  ids = data[0].split()
+                  if not ids:
+                      print('Connected; no messages from supplier yet')
+                      raise SystemExit(0)
+                  for uid in reversed(ids[-10:]):
+                      status, sizes = mail.uid('FETCH', uid, '(RFC822.SIZE)')
+                      if status != 'OK':
+                          raise SystemExit('Cannot inspect message size')
+                      size = re.search(rb'RFC822.SIZE (\d+)', b' '.join(x for x in sizes if isinstance(x, bytes)))
+                      if not size or int(size.group(1)) > MAX_BYTES:
+                          continue
+                      status, parts = mail.uid('FETCH', uid, '(BODY.PEEK[])')
+                      if status != 'OK':
+                          raise SystemExit('Cannot read supplier message')
+                      raw = next((x[1] for x in parts if isinstance(x, tuple)), None)
+                      if not raw:
+                          continue
+                      msg = email.message_from_bytes(raw, policy=policy.default)
+                      if parseaddr(str(msg.get('From', '')))[1].lower() != SENDER:
+                          continue
+                      for part in msg.iter_attachments():
+                          filename = (part.get_filename() or '').lower()
+                          if not filename.endswith(('.xls', '.xlsx')):
+                              continue
+                          payload = part.get_payload(decode=True)
+                          if not payload:
+                              continue
+                          is_xls = filename.endswith('.xls') and payload.startswith(bytes.fromhex('D0CF11E0A1B11AE1'))
+                          is_xlsx = filename.endswith('.xlsx') and payload.startswith(b'PK\x03\x04')
+                          if is_xls or is_xlsx:
+                              print('Supplier Excel attachment received; file signature OK')
+                              raise SystemExit(0)
+                  print('Connected; no valid Excel attachment found in recent supplier messages')
+          except (imaplib.IMAP4.error, OSError, ssl.SSLError):
+              raise SystemExit('Mail connection or authentication failed; check credentials and IMAP access')
+          PY
