@@ -77,23 +77,34 @@ jobs:
                   for uid in sorted(ids, key=int, reverse=True)[:20]:
                       status, sizes = mail.uid('FETCH', uid, '(RFC822.SIZE)')
                       if status != 'OK':
+                          print('Size fetch failed', flush=True)
                           continue
                       size = re.search(rb'RFC822.SIZE (\d+)', b' '.join(x for x in sizes if isinstance(x, bytes)))
                       if not size or int(size.group(1)) > MAX_BYTES:
+                          print('Message size unknown or over limit', flush=True)
                           continue
+                      print('Message size accepted', flush=True)
                       status, parts = mail.uid('FETCH', uid, '(BODY.PEEK[])')
                       if status != 'OK':
                           continue
                       raw = next((x[1] for x in parts if isinstance(x, tuple)), None)
                       if not raw:
+                          print('Message content missing', flush=True)
                           continue
+                      print('Message content received', flush=True)
                       msg = email.message_from_bytes(raw, policy=policy.default)
                       if parseaddr(str(msg.get('From', '')))[1].lower() not in allowed:
+                          print('Exact sender mismatch', flush=True)
                           continue
+                      print('Exact sender accepted', flush=True)
                       if 'бланк заказа' not in str(msg.get('Subject', '')).casefold():
+                          print('Subject does not match order form', flush=True)
                           continue
+                      print('Subject accepted', flush=True)
                       for part in msg.walk():
                           filename = (part.get_filename() or '').casefold()
+                          if filename:
+                              print(f'Attachment detected; Excel extension={filename.endswith((".xls", ".xlsx"))}; order-form name={"бланк заказа" in filename}', flush=True)
                           if 'бланк заказа' not in filename or not filename.endswith(('.xls', '.xlsx')):
                               continue
                           payload = part.get_payload(decode=True)
@@ -101,6 +112,7 @@ jobs:
                               continue
                           is_xls = filename.endswith('.xls') and payload.startswith(bytes.fromhex('D0CF11E0A1B11AE1'))
                           is_xlsx = filename.endswith('.xlsx') and payload.startswith(b'PK\x03\x04')
+                          print(f'Excel signature match={is_xls or is_xlsx}', flush=True)
                           if is_xls or is_xlsx:
                               print('Supplier order-form Excel received; file signature OK', flush=True)
                               raise SystemExit(0)
