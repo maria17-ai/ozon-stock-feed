@@ -277,14 +277,18 @@ class Ozon:
         result = data.get('result', data)
         rows = result if isinstance(result, list) else next((result[k] for k in ('items','products') if isinstance(result.get(k), list)), None)
         require(rows is not None, 'unexpected product response')
-        matches = {}
+        matches, archived = {}, set()
         for r in rows:
             a = article(r['offer_id'])
             if a in approved:
                 require(a not in matches, 'ambiguous product')
-                require(not r.get('archived'), 'approved product is archived')
                 matches[a] = str(r['offer_id'])
+                if r.get('archived'):
+                    archived.add(a)
         require(set(matches) == set(approved), 'could not resolve approved Ozon IDs')
+        matches = {a: oid for a, oid in matches.items() if a not in archived}
+        require(matches, 'no active approved cards')
+        print('Approved active cards:',len(matches),'archived skipped:',len(archived),flush=True)
         return targets, matches
 
     def stocks(self, matches, targets):
@@ -339,7 +343,7 @@ class Ozon:
         return counts
 
     def update_fish(self, desired, matches, wid):
-        require(self.live and len(desired) == 44 and set(desired) == set(matches), 'invalid write scope')
+        require(self.live and 0 < len(desired) <= 44 and set(desired) == set(matches), 'invalid write scope')
         body = {'stocks': [{'offer_id':matches[a], 'warehouse_id':wid, 'stock':q} for a,q in desired.items()]}
         data = self.api('/v2/products/stocks', body)
         rows = data['result']
@@ -445,6 +449,7 @@ def main(live):
         stage = 'Ozon warehouse and product resolution'
         api = Ozon(live)
         targets,matches = api.resolve(fish)
+        fish = {a: fish[a] for a in matches}
         stage = 'Ozon warehouse stock read'
         actual = api.stocks(matches,targets)
         stage = 'Ozon current price read'
