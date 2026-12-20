@@ -35,13 +35,28 @@ jobs:
           password = os.environ.get('MAIL_APP_PASSWORD')
           if not user or not password:
               raise SystemExit('Missing MAIL_USER or MAIL_APP_PASSWORD secret')
+          stage = 'connect'
           try:
               with imaplib.IMAP4_SSL('imap.mail.ru', 993, ssl_context=ssl.create_default_context(), timeout=45) as mail:
+                  stage = 'login'
                   mail.login(user, password)
-                  print('IMAP login OK')
-                  status, _ = mail.select('INBOX', readonly=True)
+                  print('IMAP login OK', flush=True)
+                  stage = 'open inbox (EXAMINE)'
+                  try:
+                      status, count = mail.select('INBOX', readonly=True)
+                  except imaplib.IMAP4.error:
+                      status = 'NO'
                   if status != 'OK':
-                      raise SystemExit('Cannot open inbox read-only')
+                      print('EXAMINE unavailable; using SELECT without write commands', flush=True)
+                      stage = 'open inbox (SELECT)'
+                      status, count = mail.select('INBOX')
+                  if status != 'OK':
+                      raise SystemExit('Cannot open inbox')
+                  print('Inbox opened OK', flush=True)
+                  if count and count[0] == b'0':
+                      print('Connected; inbox is empty', flush=True)
+                      raise SystemExit(0)
+                  stage = 'search sender'
                   status, data = mail.uid('SEARCH', None, 'FROM', '"' + SENDER + '"')
                   if status != 'OK':
                       raise SystemExit('Supplier search failed')
@@ -78,6 +93,6 @@ jobs:
                               print('Supplier Excel attachment received; file signature OK')
                               raise SystemExit(0)
                   print('Connected; no valid Excel attachment found in recent supplier messages')
-          except (imaplib.IMAP4.error, OSError, ssl.SSLError):
-              raise SystemExit('Mail connection or authentication failed; check credentials and IMAP access')
+          except (imaplib.IMAP4.error, OSError, ssl.SSLError) as exc:
+              raise SystemExit(f'Mail error at {stage}: {type(exc).__name__}')
           PY
