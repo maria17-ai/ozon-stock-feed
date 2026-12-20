@@ -1,7 +1,7 @@
 {
-  "version": 1,
-  "phase": "empty",
-  "date": null,
-  "digest": null,
-  "staged_at": null
+  "date": "2026-12-18",
+  "digest": "654787d2a865a6c58e8dc3a3e1cd081d0b07ef9db8fd4230b7a043229df579f5",
+  "phase": "pending",
+  "staged_at": "2026-12-20T11:19:26.011551+00:00",
+  "version": 1
 }
