@@ -35,7 +35,7 @@ jobs:
           offers=sorted(set(mapping.values()))
           if len(offers)!=44 or not all(isinstance(v,str) and v.isdigit() for v in offers):
               raise SystemExit('Invalid approved mapping')
-          allowed={'/v2/warehouse/list','/v3/product/info/list','/v3/product/list','/v2/product/info/stocks-by-warehouse/fbs','/v3/posting/fbs/list'}
+          allowed={'/v2/warehouse/list','/v3/product/info/list','/v3/product/list','/v2/product/info/stocks-by-warehouse/fbs','/v4/posting/fbs/list'}
           def api(path, body):
               if path not in allowed: raise ValueError('Non-read method not allowed')
               req=Request('https://api-seller.ozon.ru'+path,data=json.dumps(body).encode(),headers={'Client-Id':client,'Api-Key':key,'Content-Type':'application/json'},method='POST')
@@ -136,11 +136,14 @@ jobs:
               for name,wid in targets.items():
                   matches=[r for r in walk(records) if str(r.get('warehouse_id',''))==wid]
                   print(f'Warehouse {name}: stock entries {len(matches)}',flush=True)
-                  if matches: print('Warehouse stock fields:',sorted(matches[0]),flush=True)
+                  if matches:
+                      print('Warehouse stock fields:',sorted(matches[0]),flush=True)
+                      print(f'Warehouse {name}: articles with available stock {sum(int(r.get("free_stock",0))>0 for r in matches)}',flush=True)
+                      print(f'Warehouse {name}: articles with reserves {sum(int(r.get("reserved",0))>0 for r in matches)}',flush=True)
               stage='posting permission'
               now=datetime.now(timezone.utc)
               stamp=lambda d:d.isoformat(timespec='seconds').replace('+00:00','Z')
-              api('/v3/posting/fbs/list',{'dir':'ASC','filter':{'since':stamp(now-timedelta(days=1)),'to':stamp(now)},'limit':1,'offset':0,'with':{'analytics_data':False,'financial_data':False}})
+              api('/v4/posting/fbs/list',{'sort_dir':'ASC','filter':{'since':stamp(now-timedelta(days=1)),'to':stamp(now),'warehouse_ids':[targets['2Рыб']]},'limit':1,'cursor':'','with':{'analytics_data':False,'financial_data':False}})
               print('Read-only test completed; no changes to Ozon',flush=True)
           except Exception as exc:
               raise SystemExit(f'Test failed at {stage}: {type(exc).__name__}') from None
