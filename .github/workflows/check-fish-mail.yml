@@ -18,105 +18,140 @@ jobs:
       MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
       MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
     steps:
-      - name: Verify forwarded supplier Excel attachment
+      - name: Verify supplier cloud Excel download
         shell: bash
         run: |
           python3 - <<'PY'
-          import email
-          import imaplib
-          import os
-          import re
-          import ssl
+          import email, imaplib, os, re, ssl, json
           from email import policy
           from email.utils import parseaddr
+          from urllib.parse import urlsplit, urlencode, quote
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
 
+          LIMIT = 50 * 1024 * 1024
+          BASE = 'https://cloud.mail.ru/api/v2/'
           SENDER = 'opt@fish-sport.ru'
-          MAX_BYTES = 50 * 1024 * 1024
+          folder_re = re.compile(r'https://cloud\.mail\.ru/public/([A-Za-z0-9]+/[A-Za-z0-9]+)')
+
+          def allowed_url(url):
+              u = urlsplit(url)
+              h = u.hostname or ''
+              return u.scheme == 'https' and not u.username and not u.password and u.port in (None, 443) and (h == 'cloud.mail.ru' or h.endswith('.cloud.mail.ru') or h.endswith('.datacloudmail.ru'))
+
+          class SafeRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not allowed_url(newurl):
+                      raise ValueError('Unexpected redirect host')
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          opener = build_opener(SafeRedirect())
+          def read_url(url, limit):
+              if not allowed_url(url):
+                  raise ValueError('Unexpected download host')
+              with opener.open(Request(url, headers={'User-Agent':'StockFeed/1.0', 'Accept':'*/*'}), timeout=45) as response:
+                  data = response.read(limit + 1)
+              if len(data) > limit:
+                  raise ValueError('Response too large')
+              return data
+
+          def api(endpoint, **params):
+              params.update({'api':2, 'email':'anonym', 'x-email':'anonym'})
+              response = json.loads(read_url(BASE + endpoint + '?' + urlencode(params), 4*1024*1024))
+              return response['body']
+
+          def download_order_form(folder):
+              print('Cloud folder link found', flush=True)
+              listing = api('folder', weblink=folder, offset=0, limit=100, sort=json.dumps({'type':'name','order':'asc'}))
+              matches = []
+              for item in listing.get('list', []):
+                  name = str(item.get('name','')).casefold()
+                  if item.get('kind') == 'file' and 'бланк заказа' in name and 'рыболов' in name and name.endswith(('.xls','.xlsx')):
+                      matches.append(item)
+              if len(matches) != 1:
+                  raise ValueError('Expected exactly one supplier order form')
+              item = matches[0]
+              print('Unique supplier order form found', flush=True)
+              if not isinstance(item.get('size'), int) or not 0 < item['size'] <= LIMIT:
+                  raise ValueError('Unexpected file size')
+              path = str(item.get('weblink',''))
+              if not path.startswith(folder + '/') or '..' in path.split('/'):
+                  raise ValueError('Unexpected file path')
+              dispatch = api('dispatcher')
+              base = dispatch['weblink_get'][0]['url']
+              if not allowed_url(base):
+                  raise ValueError('Unexpected dispatcher host')
+              payload = read_url(base.rstrip('/') + '/' + quote(path, safe='/'), LIMIT)
+              if len(payload) != item['size']:
+                  raise ValueError('Downloaded size mismatch')
+              name = str(item['name']).casefold()
+              if not ((name.endswith('.xls') and payload.startswith(bytes.fromhex('D0CF11E0A1B11AE1'))) or (name.endswith('.xlsx') and payload.startswith(b'PK\x03\x04'))):
+                  raise ValueError('Downloaded file is not the expected Excel format')
+              print('Supplier Excel downloaded and validated; no files published', flush=True)
+
           user = os.environ.get('MAIL_USER')
           password = os.environ.get('MAIL_APP_PASSWORD')
-          forwarder = os.environ.get('MAIL_FORWARD_FROM', '').strip().lower()
-          if not user or not password or not forwarder:
-              raise SystemExit('Missing required mail secret')
-          if not re.fullmatch(r'[a-z0-9._+%-]+@[a-z0-9.-]+', forwarder):
-              raise SystemExit('Invalid forwarder address')
+          forwarder = os.environ.get('MAIL_FORWARD_FROM','').strip().lower()
+          if not user or not password or not re.fullmatch(r'[a-z0-9._+%-]+@[a-z0-9.-]+', forwarder):
+              raise SystemExit('Required mail configuration missing or invalid')
           allowed = {SENDER, forwarder}
-          stage = 'connect'
+          selected = None
+          stage = 'mail connection'
           try:
               with imaplib.IMAP4_SSL('imap.mail.ru', 993, ssl_context=ssl.create_default_context(), timeout=45) as mail:
-                  stage = 'login'
-                  mail.login(user, password)
+                  mail.login(user,password)
                   print('IMAP login OK', flush=True)
-                  stage = 'open inbox (EXAMINE)'
                   try:
-                      status, count = mail.select('INBOX', readonly=True)
+                      status, count = mail.select('INBOX',readonly=True)
                   except imaplib.IMAP4.error:
                       status = 'NO'
                   if status != 'OK':
-                      stage = 'open inbox (SELECT)'
                       try:
-                          status, count = mail.select('INBOX')
+                          status,count = mail.select('INBOX')
                       except imaplib.IMAP4.readonly:
                           if mail.state != 'SELECTED':
                               raise
                           mail.is_readonly = True
-                          status, count = 'OK', mail.response('EXISTS')[1]
+                          status,count = 'OK',mail.response('EXISTS')[1]
                   if status != 'OK':
-                      raise SystemExit('Cannot open inbox')
-                  print('Inbox opened OK', flush=True)
-                  stage = 'search senders'
+                      raise ValueError('Cannot select inbox')
+                  stage = 'sender search'
                   ids = set()
                   for sender in allowed:
-                      status, data = mail.uid('SEARCH', None, 'FROM', '"' + sender + '"')
+                      status,data = mail.uid('SEARCH',None,'FROM','"'+sender+'"')
                       if status != 'OK':
-                          raise SystemExit('Sender search failed')
+                          raise ValueError('Search failed')
                       ids.update((data[0] or b'').split())
                   print(f'Matched sender messages: {len(ids)}', flush=True)
-                  if not ids:
-                      raise SystemExit('No matching messages yet')
-                  stage = 'inspect attachments'
-                  for uid in sorted(ids, key=int, reverse=True)[:20]:
-                      status, sizes = mail.uid('FETCH', uid, '(RFC822.SIZE)')
-                      if status != 'OK':
-                          print('Size fetch failed', flush=True)
+                  stage = 'message inspection'
+                  for uid in sorted(ids,key=int,reverse=True)[:20]:
+                      status,sizes = mail.uid('FETCH',uid,'(RFC822.SIZE)')
+                      size = re.search(rb'RFC822.SIZE (\d+)', b' '.join(x for x in sizes if isinstance(x,bytes)))
+                      if status != 'OK' or not size or int(size.group(1)) > LIMIT:
                           continue
-                      size = re.search(rb'RFC822.SIZE (\d+)', b' '.join(x for x in sizes if isinstance(x, bytes)))
-                      if not size or int(size.group(1)) > MAX_BYTES:
-                          print('Message size unknown or over limit', flush=True)
+                      status,parts = mail.uid('FETCH',uid,'(BODY.PEEK[])')
+                      raw = next((x[1] for x in parts if isinstance(x,tuple)),None)
+                      if status != 'OK' or not raw:
                           continue
-                      print('Message size accepted', flush=True)
-                      status, parts = mail.uid('FETCH', uid, '(BODY.PEEK[])')
-                      if status != 'OK':
+                      msg = email.message_from_bytes(raw,policy=policy.default)
+                      if parseaddr(str(msg.get('From','')))[1].lower() not in allowed or 'бланк заказа' not in str(msg.get('Subject','')).casefold():
                           continue
-                      raw = next((x[1] for x in parts if isinstance(x, tuple)), None)
-                      if not raw:
-                          print('Message content missing', flush=True)
-                          continue
-                      print('Message content received', flush=True)
-                      msg = email.message_from_bytes(raw, policy=policy.default)
-                      if parseaddr(str(msg.get('From', '')))[1].lower() not in allowed:
-                          print('Exact sender mismatch', flush=True)
-                          continue
-                      print('Exact sender accepted', flush=True)
-                      if 'бланк заказа' not in str(msg.get('Subject', '')).casefold():
-                          print('Subject does not match order form', flush=True)
-                          continue
-                      print('Subject accepted', flush=True)
+                      links = set()
                       for part in msg.walk():
-                          filename = (part.get_filename() or '').casefold()
-                          if filename:
-                              print(f'Attachment detected; Excel extension={filename.endswith((".xls", ".xlsx"))}; order-form name={"бланк заказа" in filename}', flush=True)
-                          if 'бланк заказа' not in filename or not filename.endswith(('.xls', '.xlsx')):
-                              continue
-                          payload = part.get_payload(decode=True)
-                          if not payload:
-                              continue
-                          is_xls = filename.endswith('.xls') and payload.startswith(bytes.fromhex('D0CF11E0A1B11AE1'))
-                          is_xlsx = filename.endswith('.xlsx') and payload.startswith(b'PK\x03\x04')
-                          print(f'Excel signature match={is_xls or is_xlsx}', flush=True)
-                          if is_xls or is_xlsx:
-                              print('Supplier order-form Excel received; file signature OK', flush=True)
-                              raise SystemExit(0)
-                  raise SystemExit('No valid order-form Excel found in matched messages')
-          except (imaplib.IMAP4.error, OSError, ssl.SSLError) as exc:
-              raise SystemExit(f'Mail error at {stage}: {type(exc).__name__}')
+                          if part.get_content_type() in ('text/plain','text/html'):
+                              data = part.get_payload(decode=True) or b''
+                              body = data.decode(part.get_content_charset() or 'utf-8',errors='replace')
+                              links.update(folder_re.findall(body))
+                      if len(links) != 1:
+                          raise ValueError('Expected one cloud link in newest matching message')
+                      selected = links.pop()
+                      break
+              if selected is None:
+                  raise ValueError('No supplier price message found')
+              stage = 'public cloud download'
+              download_order_form(selected)
+          except HTTPError as exc:
+              raise SystemExit(f'HTTP status {exc.code} at {stage}')
+          except Exception as exc:
+              raise SystemExit(f'Check failed at {stage}: {type(exc).__name__}')
           PY
