@@ -1,32 +1,43 @@
 name: Update Ozon prices and stock feed
-
 on:
   workflow_dispatch:
   schedule:
     - cron: "17 * * * *"
   push:
     branches: [main]
-
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
-
 concurrency:
   group: pages
-  cancel-in-progress: true
-
+  cancel-in-progress: false
 jobs:
   build-and-deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Download repository
         uses: actions/checkout@v4
-      - name: Build feed
-        run: python3 build_feed.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Excel reader dependencies
+        run: pip install xlrd openpyxl
+      - name: Build guarded Ozon and Kit feeds
+        env:
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+          MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
+          FISH_ARTICLE_MAP: ${{ secrets.FISH_ARTICLE_MAP }}
+          OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
+          OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 fish_live.py --live
       - name: Update Yandex Kit stocks across warehouses
         env:
           YANDEX_KIT_API_TOKEN: ${{ secrets.YANDEX_KIT_API_TOKEN }}
