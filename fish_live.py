@@ -36,9 +36,13 @@ SENDER = 'opt@fish-sport.ru'
 FOLDER_RE = re.compile(r'https://cloud\.mail\.ru/public/([A-Za-z0-9]+/[A-Za-z0-9]+)')
 
 
+class ValidationError(ValueError):
+    pass
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise ValidationError(message)
 
 
 def norm(value):
@@ -277,7 +281,8 @@ class Ozon:
         for r in rows:
             a = article(r['offer_id'])
             if a in approved:
-                require(a not in matches and not r.get('archived'), 'ambiguous or archived product')
+                require(a not in matches, 'ambiguous product')
+                require(not r.get('archived'), 'approved product is archived')
                 matches[a] = str(r['offer_id'])
         require(set(matches) == set(approved), 'could not resolve approved Ozon IDs')
         return targets, matches
@@ -487,7 +492,8 @@ def main(live):
         print('Live publishing candidate built' if live else 'DRY RUN passed; no Ozon mutation, no state write, no publication',flush=True)
     except Exception as exc:
         # Do not print payloads, order data, supplier prices, IDs or credentials.
-        raise SystemExit(f'Fish sync stopped at {stage}: {type(exc).__name__}: {str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r"HTTP \d+",str(exc)) else "review required"}') from None
+        reason = str(exc) if isinstance(exc, ValidationError) or (isinstance(exc,RuntimeError) and re.fullmatch(r"HTTP \d+",str(exc))) else 'review required'
+        raise SystemExit(f'Fish sync stopped at {stage}: {type(exc).__name__}: {reason}') from None
 
 
 if __name__ == '__main__':
