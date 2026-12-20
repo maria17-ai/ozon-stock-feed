@@ -22,10 +22,10 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import email, imaplib, os, re, ssl, json
+          import email, imaplib, os, re, ssl, json, html
           from email import policy
           from email.utils import parseaddr
-          from urllib.parse import urlsplit, urlencode, quote
+          from urllib.parse import urlsplit, urlencode, quote, unquote
           from urllib.request import Request, build_opener, HTTPRedirectHandler
           from urllib.error import HTTPError, URLError
 
@@ -141,7 +141,11 @@ jobs:
                           if part.get_content_type() in ('text/plain','text/html'):
                               data = part.get_payload(decode=True) or b''
                               body = data.decode(part.get_content_charset() or 'utf-8',errors='replace')
+                              body = html.unescape(body)
+                              for _ in range(2):
+                                  body = unquote(body)
                               links.update(folder_re.findall(body))
+                      print(f'Cloud folder link candidates: {len(links)}', flush=True)
                       if len(links) != 1:
                           raise ValueError('Expected one cloud link in newest matching message')
                       selected = links.pop()
