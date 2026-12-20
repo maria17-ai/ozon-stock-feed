@@ -1,0 +1,199 @@
+name: Check combined Ozon supplier priority (dry run)
+on:
+  push:
+    branches: [fish-mail-test]
+    paths:
+      - '.github/workflows/check-fish-priority.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MAIL_USER: ${{ secrets.MAIL_USER }}
+      MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+      MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
+      FISH_ARTICLE_MAP: ${{ secrets.FISH_ARTICLE_MAP }}
+      OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
+      OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Excel readers
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fish-venv"
+          "$RUNNER_TEMP/fish-venv/bin/python" -m pip install --quiet xlrd==2.0.2 openpyxl==3.1.5
+      - name: Test combined supplier priority without publishing
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/fish-venv/bin/python" - <<'PY'
+          from pathlib import Path
+          from datetime import datetime, timezone, timedelta
+          import textwrap, re, xml.etree.ElementTree as ET
+          from collections import Counter
+          import build_feed as old
+
+          def run_checked_workflow(name):
+              # Reuse the two reviewed read-only tests from this same test branch.
+              lines=Path('.github/workflows',name).read_text(encoding='utf-8').splitlines()
+              starts=[i for i,line in enumerate(lines) if "<<'PY'" in line]
+              if len(starts)!=1: raise ValueError('Unexpected checked workflow structure')
+              start=starts[0]+1
+              end=next(i for i in range(start,len(lines)) if lines[i].strip()=='PY')
+              code=textwrap.dedent('\n'.join(lines[start:end]))
+              ns={'__name__':'__main__'}
+              exec(compile(code,name,'exec'),ns)
+              return ns
+
+          def extract_fish(ns):
+              mapping=ns['mapping']
+              records={}
+              date=None
+              for rows in ns['workbook_rows'](ns['payload'],ns['name']):
+                  active=False
+                  for row in rows:
+                      if len(row)>1:
+                          m=re.fullmatch(r'Цены на (\d{2}\.\d{2}\.\d{2,4})',str(row[1]).strip(),re.I)
+                          if m:
+                              s=m.group(1)
+                              current=datetime.strptime(s,'%d.%m.%y' if len(s)==8 else '%d.%m.%Y').date()
+                              if date and date!=current: raise ValueError('Inconsistent snapshot date')
+                              date=current
+                      if len(row)<6: continue
+                      if ns['normalized'](row[1])=='наименование товаров' and ns['normalized'](row[3])=='цена, руб.' and ns['normalized'](row[5])=='наличие':
+                          active=True
+                          continue
+                      if not active: continue
+                      match=re.search(r',\s*(\d+)\s*$',str(row[1] or ''))
+                      if not match or match[1] not in mapping: continue
+                      article=mapping[match[1]]
+                      if article in records: raise ValueError('Duplicate supplier article')
+                      records[article]=(ns['stock'](row[5]),ns['price'](row[3]))
+              if len(records)!=44 or not date: raise ValueError('Incomplete dated snapshot')
+              age=(datetime.now(timezone(timedelta(hours=3))).date()-date).days
+              if not 0<=age<=9: raise ValueError('Snapshot date outside proposed test freshness window')
+              print('Supplier price list date:',date.isoformat(),flush=True)
+              return records,date
+
+          def normalize_offer(offer):
+              return str(offer).strip().strip(chr(34)+chr(39))
+
+          def plan(fish, vlad_qty, vlad_price, free_now, fresh_snapshot, ordered=0):
+              qty, fish_price=fish
+              # An already-applied snapshot may NEVER increase the actual free stock.
+              # A new snapshot can be planned once, net of orders since the snapshot date.
+              fish_target=max(0,qty-ordered) if fresh_snapshot else min(qty,free_now)
+              if fish_target>0:
+                  return ('fish',0,fish_price,fish_target)
+              if vlad_qty>0 and vlad_price is not None:
+                  return ('vlad',vlad_qty,vlad_price,0)
+              return ('none',0,vlad_price,0)
+
+          def unit_checks():
+              assert plan((3,2100),8,2500,0,True)==('fish',0,2100,3)
+              assert plan((3,2100),8,2500,1,False)==('fish',0,2100,1)
+              assert plan((3,2100),8,2500,0,False)==('vlad',8,2500,0)
+              assert plan((3,2100),0,2500,0,False)==('none',0,2500,0)
+              assert plan((3,2100),8,2500,0,True,ordered=3)==('vlad',8,2500,0)
+              assert plan((0,2100),8,2500,0,True)==('vlad',8,2500,0)
+              print('Priority and no-restock unit cases passed: 6',flush=True)
+
+          stage='unit checks'
+          try:
+              unit_checks()
+              stage='mail snapshot'
+              mail=run_checked_workflow('check-fish-mail.yml')
+              fish,date=extract_fish(mail)
+              stage='Ozon read-only'
+              ozon=run_checked_workflow('check-ozon-api.yml')
+              actual={normalize_offer(a):a for a in ozon['offers']}
+              if set(actual)!=set(fish): raise ValueError('Ozon mapping mismatch')
+              warehouse=ozon['targets']['2Рыб']
+              current={a:0 for a in fish}
+              for r in ozon['records']:
+                  if str(r.get('warehouse_id'))==warehouse:
+                      a=normalize_offer(r['offer_id'])
+                      if a in current:
+                          current[a]+=int(r['free_stock'])
+              print('Ozon warehouse currently positive:',sum(q>0 for q in current.values()),flush=True)
+              stage='orders after price list date'
+              since=datetime.combine(date,datetime.min.time(),tzinfo=timezone(timedelta(hours=3))).astimezone(timezone.utc)
+              now=datetime.now(timezone.utc)
+              stamp=lambda d:d.isoformat(timespec='seconds').replace('+00:00','Z')
+              ordered=Counter()
+              cursor=''
+              seen=set()
+              for _ in range(30):
+                  data=ozon['api']('/v4/posting/fbs/list',{'sort_dir':'ASC','filter':{'since':stamp(since),'to':stamp(now),'warehouse_ids':[warehouse]},'limit':100,'cursor':cursor,'with':{'analytics_data':False,'financial_data':False}})
+                  result=data.get('result',data)
+                  postings=ozon['rows'](result,'postings','items')
+                  if postings is None: raise ValueError('Unexpected posting schema')
+                  for p in postings:
+                      number=str(p.get('posting_number',''))
+                      if not number or number in seen: raise ValueError('Duplicate or missing posting identity')
+                      seen.add(number)
+                      for item in p.get('products',[]):
+                          a=normalize_offer(item.get('offer_id',''))
+                          if a in fish:
+                              ordered[a]+=int(item['quantity'])
+                  if not result.get('has_next'): break
+                  nxt=result.get('cursor')
+                  if not nxt or nxt==cursor: raise ValueError('Invalid posting pagination')
+                  cursor=nxt
+              else: raise ValueError('Posting pagination limit reached')
+              print('Target warehouse postings since snapshot:',len(seen),flush=True)
+              stage='existing supplier feed'
+              old.download_source()
+              vlad,sale,standard=old.extract_supplier_data(old.OZON_SUPPLIER_LOCATION,require_location=True)
+              old.write_feed(vlad,sale,standard)
+              root=ET.parse(old.OUTPUT_FILE).getroot()
+              items=root.findall('./shop/offers/offer')
+              before={o.attrib['id']:ET.tostring(o) for o in items}
+              if len(before)!=len(items): raise ValueError('Duplicate feed identifier')
+              by_id={o.attrib['id']:o for o in items}
+              if not all(a in by_id for a in actual.values()):
+                  print('Approved actual Ozon IDs in existing feed:',sum(a in by_id for a in actual.values()),flush=True)
+                  raise ValueError('Existing feed missing an approved exact identifier')
+              stage='combined dry-run'
+              scenarios={True:Counter(),False:Counter()}
+              both=0
+              for a,fish_info in fish.items():
+                  old_item=by_id[actual[a]]
+                  outlet=old_item.find('./outlets/outlet')
+                  if outlet is None or outlet.attrib.get('warehouse_name')!='2': raise ValueError('Unexpected legacy warehouse')
+                  vq=int(outlet.attrib['instock'])
+                  vp=old_item.findtext('price')
+                  vp=int(vp) if vp is not None else None
+                  if vq>0 and fish_info[0]>0: both+=1
+                  for fresh in (True,False):
+                      source,qty,price,target=plan(fish_info,vq,vp,current[a],fresh,ordered[a])
+                      scenarios[fresh][source]+=1
+                      if not fresh: continue
+                      if source=='fish':
+                          outlet.set('instock','0')
+                          pe=old_item.find('price')
+                          if pe is None: pe=ET.SubElement(old_item,'price')
+                          pe.text=str(price)
+                      elif source=='none' and vq>0 and vp is None:
+                          outlet.set('instock','0')
+                      assert not (target>0 and int(outlet.attrib['instock'])>0)
+              after={o.attrib['id']:ET.tostring(o) for o in items}
+              changed={a for a in before if before[a]!=after[a]}
+              assert changed<=set(actual.values())
+              assert len(items)==len(before)
+              assert all(len(o.findall('./outlets/outlet'))==1 and o.find('./outlets/outlet').attrib['warehouse_name']=='2' for o in items)
+              print('Total existing Ozon feed offers:',len(items),flush=True)
+              print('Matched approved articles in existing feed:',len(actual),flush=True)
+              print('Available from both suppliers before priority:',both,flush=True)
+              print('New snapshot plan:',dict(scenarios[True]),flush=True)
+              print('Same snapshot repeat plan (no new fish stock):',dict(scenarios[False]),flush=True)
+              print('Changed approved feed rows:',len(changed),flush=True)
+              print('Unapproved feed rows changed: 0',flush=True)
+              print('Candidate has NO recurring 2Ryб stock outlet',flush=True)
+              print('Combined dry-run passed. No stock write, no price write, no Pages deployment, no Kit sync.',flush=True)
+          except Exception as exc:
+              raise SystemExit(f'Combined test failed at {stage}: {type(exc).__name__}') from None
+          PY

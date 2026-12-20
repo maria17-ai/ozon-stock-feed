@@ -1,0 +1,219 @@
+name: Check fish supplier mail (read only)
+
+on:
+  push:
+    branches: [fish-mail-test]
+    paths:
+      - '.github/workflows/check-fish-mail.yml'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  check-mail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      MAIL_USER: ${{ secrets.MAIL_USER }}
+      MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+      MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
+      FISH_ARTICLE_MAP: ${{ secrets.FISH_ARTICLE_MAP }}
+    steps:
+      - name: Install spreadsheet readers
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fish-venv"
+          "$RUNNER_TEMP/fish-venv/bin/python" -m pip install --quiet xlrd==2.0.2 openpyxl==3.1.5
+      - name: Verify supplier download and dry-run prices and stocks
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/fish-venv/bin/python" - <<'PY'
+          import email, imaplib, os, re, ssl, json, html, io
+          from email import policy
+          from email.utils import parseaddr
+          from urllib.parse import urlsplit, urlencode, quote, unquote
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+          from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING
+          import xlrd, openpyxl
+
+          LIMIT = 50 * 1024 * 1024
+          BASE = 'https://cloud.mail.ru/api/v2/'
+          SENDER = 'opt@fish-sport.ru'
+          folder_re = re.compile(r'https://cloud\.mail\.ru/public/([A-Za-z0-9]+/[A-Za-z0-9]+)')
+          def allowed_url(url):
+              u = urlsplit(url)
+              h = u.hostname or ''
+              return u.scheme == 'https' and not u.username and not u.password and u.port in (None, 443) and (h == 'cloud.mail.ru' or h.endswith('.cloud.mail.ru') or h.endswith('.datacloudmail.ru'))
+          class SafeRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not allowed_url(newurl):
+                      raise ValueError('Unexpected redirect host')
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          opener = build_opener(SafeRedirect())
+          def read_url(url, limit):
+              if not allowed_url(url):
+                  raise ValueError('Unexpected download host')
+              with opener.open(Request(url, headers={'User-Agent':'StockFeed/1.0','Accept':'*/*'}), timeout=45) as response:
+                  data = response.read(limit + 1)
+              if len(data) > limit:
+                  raise ValueError('Response too large')
+              return data
+          def api(endpoint, **params):
+              params.update({'api':2,'email':'anonym','x-email':'anonym'})
+              return json.loads(read_url(BASE + endpoint + '?' + urlencode(params), 4*1024*1024))['body']
+          def download_order_form(folder):
+              print('Cloud folder link found', flush=True)
+              listing = api('folder', weblink=folder, offset=0, limit=100, sort=json.dumps({'type':'name','order':'asc'}))
+              matches = []
+              for item in listing['list']:
+                  name = str(item.get('name','')).casefold()
+                  if item.get('kind') == 'file' and 'бланк заказа' in name and 'рыболов' in name and name.endswith(('.xls','.xlsx')):
+                      matches.append(item)
+              if len(matches) != 1:
+                  raise ValueError('Expected exactly one supplier order form')
+              item = matches[0]
+              print('Unique supplier order form found', flush=True)
+              if not isinstance(item.get('size'), int) or not 0 < item['size'] <= LIMIT:
+                  raise ValueError('Unexpected file size')
+              path = str(item.get('weblink',''))
+              if not path.startswith(folder + '/') or '..' in path.split('/'):
+                  raise ValueError('Unexpected file path')
+              base = api('dispatcher')['weblink_get'][0]['url']
+              if not allowed_url(base):
+                  raise ValueError('Unexpected dispatcher host')
+              payload = read_url(base.rstrip('/') + '/' + quote(path, safe='/'), LIMIT)
+              if len(payload) != item['size']:
+                  raise ValueError('Downloaded size mismatch')
+              name = str(item['name']).casefold()
+              if not ((name.endswith('.xls') and payload.startswith(bytes.fromhex('D0CF11E0A1B11AE1'))) or (name.endswith('.xlsx') and payload.startswith(b'PK\x03\x04'))):
+                  raise ValueError('Downloaded file is not the expected Excel format')
+              print('Supplier Excel downloaded and validated; no files published', flush=True)
+              return payload, name
+
+          def normalized(value):
+              return str(value if value is not None else '').strip().casefold()
+          def stock(value):
+              key=normalized(value)
+              if key == 'есть': return 1
+              if key in ('мало','', 'нет'): return 0
+              num=Decimal(key.replace(',','.'))
+              if not num.is_finite() or num < 0 or num != num.to_integral_value():
+                  raise ValueError('Invalid stock')
+              return int(num)
+          def price(value):
+              raw=Decimal(str(value).replace(',','.'))
+              if not raw.is_finite() or raw <= 0:
+                  raise ValueError('Invalid price')
+              base=(raw*Decimal('1.05')).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+              result=(base+max(base*Decimal('.20'),Decimal('250'))+Decimal('546.20'))/Decimal('.47')
+              return int((result/10).to_integral_value(rounding=ROUND_CEILING)*10)
+          def workbook_rows(payload, name):
+              if name.endswith('.xls'):
+                  book=xlrd.open_workbook(file_contents=payload,on_demand=True)
+                  try:
+                      for s in book.sheets():
+                          yield (s.row_values(i)[:9] for i in range(s.nrows))
+                  finally:
+                      book.release_resources()
+              else:
+                  book=openpyxl.load_workbook(io.BytesIO(payload),read_only=True,data_only=True,keep_links=False)
+                  try:
+                      for s in book.worksheets:
+                          yield s.iter_rows(max_col=9,values_only=True)
+                  finally:
+                      book.close()
+          def dry_run(payload,name,mapping):
+              seen={}
+              headers=0
+              for rows in workbook_rows(payload,name):
+                  active=False
+                  for row in rows:
+                      if len(row)<6: continue
+                      if normalized(row[1])=='наименование товаров' and normalized(row[3])=='цена, руб.' and normalized(row[5])=='наличие':
+                          active=True
+                          headers+=1
+                          continue
+                      if not active: continue
+                      match=re.search(r',\s*(\d+)\s*$',str(row[1] or ''))
+                      if not match or match[1] not in mapping: continue
+                      code=match[1]
+                      if code in seen:
+                          raise ValueError('Duplicate approved supplier article')
+                      seen[code]=(mapping[code],stock(row[5]),price(row[3]))
+              if headers != 5:
+                  raise ValueError('Unexpected product sheet structure')
+              print('Approved mapping entries:',len(mapping),flush=True)
+              print('Unique supplier articles matched:',len(seen),flush=True)
+              print('Missing approved articles:',len(mapping)-len(seen),flush=True)
+              print('Available approved articles:',sum(q>0 for _,q,_ in seen.values()),flush=True)
+              print('Zero stock approved articles:',sum(q==0 for _,q,_ in seen.values())+len(mapping)-len(seen),flush=True)
+              print('Calculated Ozon prices:',len(seen),flush=True)
+              if len(seen)!=len(mapping):
+                  raise ValueError('Mapping incomplete; requires review')
+              print('Dry run complete; no data sent to Ozon or published',flush=True)
+
+          user=os.environ.get('MAIL_USER')
+          password=os.environ.get('MAIL_APP_PASSWORD')
+          forwarder=os.environ.get('MAIL_FORWARD_FROM','').strip().lower()
+          if not user or not password or not re.fullmatch(r'[a-z0-9._+%-]+@[a-z0-9.-]+',forwarder):
+              raise SystemExit('Required mail configuration missing or invalid')
+          allowed={SENDER,forwarder}
+          selected=None
+          stage='mapping validation'
+          try:
+              mapping=json.loads(os.environ['FISH_ARTICLE_MAP'])
+              if len(mapping)!=44 or len(set(mapping.values()))!=44 or not all(re.fullmatch(r'\d+',k) and re.fullmatch(r'\d+',v) for k,v in mapping.items()):
+                  raise ValueError('Invalid mapping')
+              stage='mail connection'
+              with imaplib.IMAP4_SSL('imap.mail.ru',993,ssl_context=ssl.create_default_context(),timeout=45) as mail:
+                  mail.login(user,password)
+                  print('IMAP login OK',flush=True)
+                  try:
+                      status,count=mail.select('INBOX',readonly=True)
+                  except imaplib.IMAP4.error:
+                      status='NO'
+                  if status!='OK':
+                      try:
+                          status,count=mail.select('INBOX')
+                      except imaplib.IMAP4.readonly:
+                          if mail.state!='SELECTED': raise
+                          mail.is_readonly=True
+                          status,count='OK',mail.response('EXISTS')[1]
+                  if status!='OK': raise ValueError('Cannot select inbox')
+                  stage='sender search'
+                  ids=set()
+                  for sender in allowed:
+                      status,data=mail.uid('SEARCH',None,'FROM','"'+sender+'"')
+                      if status!='OK': raise ValueError('Search failed')
+                      ids.update((data[0] or b'').split())
+                  print(f'Matched sender messages: {len(ids)}',flush=True)
+                  stage='message inspection'
+                  for uid in sorted(ids,key=int,reverse=True)[:20]:
+                      status,sizes=mail.uid('FETCH',uid,'(RFC822.SIZE)')
+                      size=re.search(rb'RFC822.SIZE (\d+)',b' '.join(x for x in sizes if isinstance(x,bytes)))
+                      if status!='OK' or not size or int(size.group(1))>LIMIT: continue
+                      status,parts=mail.uid('FETCH',uid,'(BODY.PEEK[])')
+                      raw=next((x[1] for x in parts if isinstance(x,tuple)),None)
+                      if status!='OK' or not raw: continue
+                      msg=email.message_from_bytes(raw,policy=policy.default)
+                      if parseaddr(str(msg.get('From','')))[1].lower() not in allowed or 'бланк заказа' not in str(msg.get('Subject','')).casefold(): continue
+                      links=set()
+                      for part in msg.walk():
+                          if part.get_content_type() in ('text/plain','text/html'):
+                              data=part.get_payload(decode=True) or b''
+                              body=html.unescape(data.decode(part.get_content_charset() or 'utf-8',errors='replace'))
+                              for _ in range(2): body=unquote(body)
+                              links.update(folder_re.findall(body))
+                      print(f'Cloud folder link candidates: {len(links)}',flush=True)
+                      if len(links)!=1: raise ValueError('Expected one cloud link in newest matching message')
+                      selected=links.pop()
+                      break
+              if selected is None: raise ValueError('No supplier price message found')
+              stage='public cloud download'
+              payload,name=download_order_form(selected)
+              stage='spreadsheet dry-run'
+              dry_run(payload,name,mapping)
+          except HTTPError as exc:
+              raise SystemExit(f'HTTP status {exc.code} at {stage}')
+          except Exception as exc:
+              raise SystemExit(f'Check failed at {stage}: {type(exc).__name__}')
+          PY
