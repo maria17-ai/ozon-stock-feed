@@ -1,0 +1,124 @@
+name: Check Ozon Seller API (read only)
+on:
+  push:
+    branches: [fish-mail-test]
+    paths:
+      - '.github/workflows/check-ozon-api.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  read-ozon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
+      OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
+      FISH_ARTICLE_MAP: ${{ secrets.FISH_ARTICLE_MAP }}
+    steps:
+      - name: Read warehouse, product and stock data
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, re
+          from datetime import datetime, timedelta, timezone
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          opener=build_opener(NoRedirect())
+          client=os.environ['OZON_CLIENT_ID'].strip()
+          key=os.environ['OZON_API_KEY'].strip()
+          if not client.isdigit() or not key:
+              raise SystemExit('Ozon credentials missing or invalid')
+          mapping=json.loads(os.environ['FISH_ARTICLE_MAP'])
+          offers=sorted(set(mapping.values()))
+          if len(offers)!=44 or not all(isinstance(v,str) and v.isdigit() for v in offers):
+              raise SystemExit('Invalid approved mapping')
+          allowed={'/v2/warehouse/list','/v3/product/info/list','/v2/product/info/stocks-by-warehouse/fbs','/v3/posting/fbs/list'}
+          def api(path, body):
+              if path not in allowed: raise ValueError('Non-read method not allowed')
+              req=Request('https://api-seller.ozon.ru'+path,data=json.dumps(body).encode(),headers={'Client-Id':client,'Api-Key':key,'Content-Type':'application/json'},method='POST')
+              try:
+                  with opener.open(req,timeout=35) as resp:
+                      data=json.loads(resp.read(15*1024*1024))
+              except HTTPError as exc:
+                  raise SystemExit(f'{path}: HTTP {exc.code}') from None
+              print(path+': OK',flush=True)
+              return data
+          def rows(data, *keys):
+              if isinstance(data,list): return data
+              if isinstance(data,dict):
+                  for k in keys:
+                      if isinstance(data.get(k),list): return data[k]
+                  if isinstance(data.get('result'),(dict,list)):
+                      return rows(data['result'],*keys)
+              return None
+          def norm(name): return re.sub(r'\s+','',str(name)).casefold()
+          def walk(value):
+              if isinstance(value,dict):
+                  yield value
+                  for child in value.values(): yield from walk(child)
+              elif isinstance(value,list):
+                  for child in value: yield from walk(child)
+          stage='warehouses'
+          try:
+              all_warehouses=[]
+              cursor=''
+              for _ in range(10):
+                  data=api('/v2/warehouse/list',{'limit':100,'cursor':cursor})
+                  result=data.get('result',data) if isinstance(data,dict) else data
+                  page=rows(result,'warehouses','items')
+                  if page is None: raise ValueError('Unexpected warehouse schema')
+                  all_warehouses.extend(page)
+                  if not isinstance(result,dict) or not result.get('has_next'): break
+                  nxt=result.get('cursor')
+                  if not nxt or nxt==cursor: raise ValueError('Invalid pagination')
+                  cursor=nxt
+              else: raise ValueError('Too many warehouse pages')
+              targets={}
+              for name in ('2Рыб','2'):
+                  matches=[w for w in all_warehouses if norm(w.get('name',''))==norm(name)]
+                  print(f'Warehouse {name}: {len(matches)} matched',flush=True)
+                  if len(matches)!=1: raise ValueError('Warehouse name not unique or missing')
+                  targets[name]=str(matches[0]['warehouse_id'])
+                  if not targets[name].isdigit(): raise ValueError('Invalid warehouse identifier')
+              if targets['2Рыб']==targets['2']: raise ValueError('Warehouse collision')
+              stage='products'
+              data=api('/v3/product/info/list',{'offer_id':offers})
+              items=rows(data,'items','products')
+              if items is None: raise ValueError('Unexpected product schema')
+              found={str(p.get('offer_id')) for p in items} & set(offers)
+              print('Approved Ozon offers found:',len(found), 'of',len(offers),flush=True)
+              if found!=set(offers): raise ValueError('Approved Ozon offer missing')
+              stage='stocks'
+              cursor=''
+              records=[]
+              for _ in range(10):
+                  data=api('/v2/product/info/stocks-by-warehouse/fbs',{'offer_id':offers,'limit':100,'cursor':cursor})
+                  result=data.get('result',data) if isinstance(data,dict) else data
+                  page=rows(result,'items','stocks','products')
+                  if page is None:
+                      print('Stock response top-level fields:',sorted(result) if isinstance(result,dict) else type(result).__name__,flush=True)
+                      raise ValueError('Unexpected stock schema')
+                  records.extend(page)
+                  if not isinstance(result,dict) or not result.get('has_next'): break
+                  nxt=result.get('cursor')
+                  if not nxt or nxt==cursor: raise ValueError('Invalid stock pagination')
+                  cursor=nxt
+              else: raise ValueError('Too many stock pages')
+              print('Stock response rows:',len(records),flush=True)
+              if records:
+                  print('Stock row fields:',sorted(records[0]),flush=True)
+              for name,wid in targets.items():
+                  matches=[r for r in walk(records) if str(r.get('warehouse_id',''))==wid]
+                  print(f'Warehouse {name}: stock entries {len(matches)}',flush=True)
+                  if matches: print('Warehouse stock fields:',sorted(matches[0]),flush=True)
+              stage='posting permission'
+              now=datetime.now(timezone.utc)
+              stamp=lambda d:d.isoformat(timespec='seconds').replace('+00:00','Z')
+              api('/v3/posting/fbs/list',{'dir':'ASC','filter':{'since':stamp(now-timedelta(days=1)),'to':stamp(now)},'limit':1,'offset':0,'with':{'analytics_data':False,'financial_data':False}})
+              print('Read-only test completed; no changes to Ozon',flush=True)
+          except Exception as exc:
+              raise SystemExit(f'Test failed at {stage}: {type(exc).__name__}') from None
+          PY
