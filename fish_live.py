@@ -241,11 +241,16 @@ class Ozon:
 
     def pages(self, path, body, field, max_pages=40):
         cursor, rows = '', []
+        fields = (field,) if isinstance(field, str) else field
         for _ in range(max_pages):
             data = self.api(path, dict(body, cursor=cursor))
             result = data.get('result', data)
-            require(isinstance(result, dict) and isinstance(result.get(field), list), 'unexpected response structure')
-            page = result[field]
+            if isinstance(result, list):
+                rows.extend(result)
+                return rows
+            require(isinstance(result, dict), 'unexpected response structure')
+            page = next((result[k] for k in fields if isinstance(result.get(k), list)), None)
+            require(page is not None, 'unexpected response list')
             rows.extend(page)
             more = result.get('has_next', bool(result.get('cursor')) and len(page) >= body['limit'])
             if not more:
@@ -256,7 +261,7 @@ class Ozon:
         raise ValueError('API pagination limit')
 
     def resolve(self, approved):
-        warehouses = self.pages('/v2/warehouse/list', {'limit': 100}, 'warehouses')
+        warehouses = self.pages('/v2/warehouse/list', {'limit': 100}, ('warehouses','items'))
         targets = {}
         for name in ('2Рыб', '2'):
             matches = [w for w in warehouses if norm(w.get('name')).replace(' ', '') == norm(name).replace(' ', '')]
@@ -265,7 +270,9 @@ class Ozon:
         require(targets['2Рыб'] != targets['2'], 'warehouse collision')
         variants = sorted({v for a in approved for v in (a, '"'+a+'"', "'"+a+"'", "'"+a)})
         data = self.api('/v3/product/list', {'filter': {'offer_id': variants, 'visibility': 'ALL'}, 'limit': 1000, 'last_id': ''})
-        rows = data.get('result', data)['items']
+        result = data.get('result', data)
+        rows = result if isinstance(result, list) else next((result[k] for k in ('items','products') if isinstance(result.get(k), list)), None)
+        require(rows is not None, 'unexpected product response')
         matches = {}
         for r in rows:
             a = article(r['offer_id'])
@@ -276,7 +283,8 @@ class Ozon:
         return targets, matches
 
     def stocks(self, matches, targets):
-        rows = self.pages('/v2/product/info/stocks-by-warehouse/fbs', {'offer_id': list(matches.values()), 'limit': 100}, 'items')
+        rows = self.pages('/v2/product/info/stocks-by-warehouse/fbs', {'offer_id': list(matches.values()), 'limit': 100}, ('items','stocks','products'))
+        require(rows, 'empty warehouse stock response')
         result = {a: {'fish': 0, 'reserved': 0, 'vlad': 0} for a in matches}
         seen = set()
         for r in rows:
@@ -429,11 +437,14 @@ def main(live):
         date, digest, fish = read_snapshot(mapping)
         now = datetime.now(timezone.utc)
         state, new = state_for_snapshot(state,date,digest,now)
-        stage = 'Ozon read-only data'
+        stage = 'Ozon warehouse and product resolution'
         api = Ozon(live)
         targets,matches = api.resolve(fish)
+        stage = 'Ozon warehouse stock read'
         actual = api.stocks(matches,targets)
+        stage = 'Ozon current price read'
         current_prices = api.prices(matches)
+        stage = 'Ozon posting read'
         pending = state['phase']=='pending'
         desired = desired_stock(fish,api.ordered(date,matches,targets['2Рыб']),actual) if pending else {a:0 for a in fish}
         stage = 'legacy feed'
