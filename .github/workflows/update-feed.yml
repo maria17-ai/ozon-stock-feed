@@ -1,17 +1,21 @@
 name: Update Ozon prices and stock feed
+
 on:
   workflow_dispatch:
   schedule:
     - cron: "17 * * * *"
   push:
     branches: [main]
+
 permissions:
   contents: write
   pages: write
   id-token: write
+
 concurrency:
   group: pages
   cancel-in-progress: false
+
 jobs:
   build-and-deploy:
     if: github.ref == 'refs/heads/main'
@@ -34,6 +38,7 @@ jobs:
           MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
           MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
           FISH_ARTICLE_MAP: ${{ secrets.FISH_ARTICLE_MAP }}
+          FISH_EXTRA_ARTICLE_MAP: ${{ secrets.FISH_EXTRA_ARTICLE_MAP }}
           OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
           OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
