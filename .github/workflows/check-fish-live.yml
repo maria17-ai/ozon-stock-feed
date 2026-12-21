@@ -1,11 +1,14 @@
 name: Check guarded fish sync (dry run)
+
 on:
   push:
-    branches: [fish-mail-test]
+    branches: [fish-mail-test, fish-migrated-10]
     paths: ['.github/workflows/check-fish-live.yml', 'fish_live.py', 'fish_sync_state.json']
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   dry-run:
     runs-on: ubuntu-latest
@@ -14,6 +17,7 @@ jobs:
       MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
       MAIL_FORWARD_FROM: ${{ secrets.MAIL_FORWARD_FROM }}
       FISH_ARTICLE_MAP: ${{ secrets.FISH_ARTICLE_MAP }}
+      FISH_EXTRA_ARTICLE_MAP: ${{ secrets.FISH_EXTRA_ARTICLE_MAP }}
       OZON_CLIENT_ID: ${{ secrets.OZON_CLIENT_ID }}
       OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
     steps:
