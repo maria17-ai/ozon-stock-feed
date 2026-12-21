@@ -184,7 +184,7 @@ def workbook_rows(data, name):
             book.close()
 
 
-def read_snapshot(mapping):
+def read_snapshot(mapping, extra):
     data, name = download_excel(newest_folder())
     found, date, headers = {}, None, 0
     for rows in workbook_rows(data, name):
@@ -217,9 +217,12 @@ def read_snapshot(mapping):
     # Partial/missing matches are deliberately blocked from auto-activation rather
     # than silently treating a broken worksheet as a real zero-stock snapshot.
     require(set(found) == set(mapping.values()), 'approved supplier article missing; review required')
-    digest = hashlib.sha256(json.dumps([date.isoformat(), sorted(found.items())], separators=(',', ':')).encode()).hexdigest()
+    def digest_for(items):
+        return hashlib.sha256(json.dumps([date.isoformat(), sorted(items.items())], separators=(',', ':')).encode()).hexdigest()
+    digest = digest_for({a: item for a, item in found.items() if a not in extra})
+    extra_digest = digest_for({a: item for a, item in found.items() if a in extra})
     print('Price list validated:', date.isoformat(), 'available articles:', sum(q > 0 for q, _ in found.values()), flush=True)
-    return date, digest, found
+    return date, digest, extra_digest, found
 
 
 def request_json(url, body, headers, method='POST'):
@@ -264,7 +267,7 @@ class Ozon:
             cursor = nxt
         raise ValueError('API pagination limit')
 
-    def resolve(self, approved):
+    def resolve(self, approved, extra):
         warehouses = self.pages('/v2/warehouse/list', {'limit': 100}, ('warehouses','items'))
         targets = {}
         for name in ('2Рыб', '2'):
@@ -282,6 +285,8 @@ class Ozon:
             a = article(r['offer_id'])
             if a in approved:
                 require(a not in matches, 'ambiguous product')
+                if a in extra:
+                    require(str(r['offer_id']) == a and int(r['product_id']) == extra[a]['product_id'], 'migrated card identity mismatch')
                 matches[a] = str(r['offer_id'])
                 if r.get('archived'):
                     archived.add(a)
@@ -343,7 +348,7 @@ class Ozon:
         return counts
 
     def update_fish(self, desired, matches, wid):
-        require(self.live and 0 < len(desired) <= 44 and set(desired) == set(matches), 'invalid write scope')
+        require(self.live and 0 < len(desired) <= 54 and set(desired) == set(matches), 'invalid write scope')
         body = {'stocks': [{'offer_id':matches[a], 'warehouse_id':wid, 'stock':q} for a,q in desired.items()]}
         data = self.api('/v2/products/stocks', body)
         rows = data['result']
@@ -376,7 +381,7 @@ class Ledger:
         self.sha = data['content']['sha']
 
 
-def state_for_snapshot(state, date, digest, now):
+def state_for_snapshot(state, date, digest, extra_digest, now):
     require(state.get('version') == 1 and state.get('phase') in ('empty','pending','applying','applied'), 'invalid persistent state')
     if state['phase'] == 'applying':
         raise ValueError('uncertain previous stock write; manual review needed, never retry automatically')
@@ -385,9 +390,15 @@ def state_for_snapshot(state, date, digest, now):
         require(old_date <= date.isoformat(), 'older supplier snapshot; no changes')
     if old_date == date.isoformat():
         require(state['digest'] == digest, 'same-date supplier file changed; review required')
-        return state, False
+        if 'extra_digest' in state:
+            require(state['extra_digest'] == extra_digest, 'same-date migrated articles changed; review required')
+            return state, False, False
+        # The ten migrated cards were manually activated for the 18 Dec price list.
+        # Never replay that dated batch, even if some units have since sold.
+        require(old_date == '2026-12-18' and state['phase'] == 'applied', 'migration baseline must already be applied')
+        return dict(state, extra_digest=extra_digest), False, True
     # New dated price list. No expiry/zeroing for delayed mail; hold existing free stock.
-    return {'version':1,'date':date.isoformat(),'digest':digest,'phase':'pending','staged_at':now.isoformat()}, True
+    return {'version':1,'date':date.isoformat(),'digest':digest,'extra_digest':extra_digest,'phase':'pending','staged_at':now.isoformat()}, True, False
 
 
 def desired_stock(fish, orders, actual):
@@ -403,13 +414,33 @@ def ready_to_apply(fish, desired, actual, prices, state, now):
     return all(q==0 or (actual[a]['vlad']==0 and prices[a]==fish[a][1]) for a,q in desired.items())
 
 
-def adjust_feed(fish, matches, actual, desired, current_prices, pending):
+def adjust_feed(fish, matches, actual, desired, current_prices, pending, extra):
     root = ET.parse(legacy.OUTPUT_FILE).getroot()
     items = root.findall('./shop/offers/offer')
     before = {o.attrib['id']:ET.tostring(o) for o in items}
     require(len(before)==len(items), 'duplicate feed IDs')
     by_id = {o.attrib['id']:o for o in items}
-    require(set(matches.values()) <= set(by_id), 'approved exact IDs missing from feed')
+    overlap = {oid for a, oid in matches.items() if a not in extra}
+    require(overlap <= set(by_id), 'approved exact IDs missing from feed')
+    container = root.find('./shop/offers')
+    added, removed = set(), set()
+    for a, meta in extra.items():
+        old = meta['old']
+        if old in by_id:
+            container.remove(by_id.pop(old))
+            removed.add(old)
+        if a not in matches:
+            continue
+        oid = matches[a]
+        require(not any(article(i) == a and i != oid for i in by_id), 'migrated numeric feed ID collides with legacy ID')
+        if oid not in by_id:
+            o = ET.SubElement(container, 'offer', {'id': oid})
+            outlets = ET.SubElement(o, 'outlets')
+            ET.SubElement(outlets, 'outlet', {'warehouse_name': '2', 'instock': '0'})
+            by_id[oid] = o
+            added.add(oid)
+        else:
+            require(by_id[oid].find('./outlets/outlet').get('instock') == '0', 'migrated article has unexpected legacy stock')
     for a, oid in matches.items():
         o = by_id[oid]
         outlets = o.findall('./outlets/outlet')
@@ -418,7 +449,7 @@ def adjust_feed(fish, matches, actual, desired, current_prices, pending):
         # warehouse before enabling fish. After application, live free stock alone
         # decides priority, so an already-sold article never returns from old data.
         fish_active = actual[a]['fish']>0 or (pending and desired[a]>0)
-        if fish_active:
+        if fish_active or a in extra:
             outlets[0].set('instock','0')
             p = fish[a][1] or current_prices[a]
             require(p>0, 'fish price missing')
@@ -426,13 +457,16 @@ def adjust_feed(fish, matches, actual, desired, current_prices, pending):
             if pe is None:
                 pe = ET.SubElement(o,'price')
             pe.text = str(int(p))
-    after = {o.attrib['id']:ET.tostring(o) for o in items}
-    changed = {a for a in before if before[a]!=after[a]}
+    final_items = root.findall('./shop/offers/offer')
+    after = {o.attrib['id']:ET.tostring(o) for o in final_items}
+    require(len(after) == len(final_items), 'duplicate final feed IDs')
+    require(set(after)-set(before) == added and set(before)-set(after) == removed, 'unexpected feed additions/removals')
+    changed = {a for a in before.keys() & after.keys() if before[a]!=after[a]}
     require(changed <= set(matches.values()), 'nonapproved feed changed')
     ET.indent(root, space='  ')
     ET.ElementTree(root).write(legacy.OUTPUT_FILE, encoding='utf-8', xml_declaration=True)
     Path(legacy.XML_OUTPUT_FILE).write_bytes(Path(legacy.OUTPUT_FILE).read_bytes())
-    print('Validated feed offers:',len(items),'approved changed:',len(changed),'others changed: 0',flush=True)
+    print('Validated feed offers:',len(final_items),'approved changed:',len(changed),'migrated added:',len(added),'obsolete IDs removed:',len(removed),'others changed: 0',flush=True)
 
 
 def main(live):
@@ -440,15 +474,20 @@ def main(live):
     try:
         mapping = json.loads(os.environ['FISH_ARTICLE_MAP'])
         require(len(mapping)==44 and len(set(mapping.values()))==44 and all(k.isdigit() and v.isdigit() for k,v in mapping.items()), 'invalid approved mapping')
+        extra = json.loads(os.environ['FISH_EXTRA_ARTICLE_MAP'])
+        require(isinstance(extra,dict) and len(extra)==10 and all(a.isdigit() and isinstance(m,dict) and set(m)=={'old','product_id'} and isinstance(m['old'],str) and re.fullmatch(r'[a-z0-9]+',m['old']) and isinstance(m['product_id'],int) and m['product_id']>0 for a,m in extra.items()), 'invalid migrated article map')
+        require(not set(extra) & (set(mapping) | set(mapping.values())), 'migrated article overlaps existing map')
+        require(len({m['old'] for m in extra.values()})==10 and len({m['product_id'] for m in extra.values()})==10, 'duplicate migrated identity')
+        mapping.update({a:a for a in extra})
         ledger = Ledger(live)
         state = ledger.get()
         stage = 'supplier snapshot'
-        date, digest, fish = read_snapshot(mapping)
+        date, digest, extra_digest, fish = read_snapshot(mapping,extra)
         now = datetime.now(timezone.utc)
-        state, new = state_for_snapshot(state,date,digest,now)
+        state, new, migrated = state_for_snapshot(state,date,digest,extra_digest,now)
         stage = 'Ozon warehouse and product resolution'
         api = Ozon(live)
-        targets,matches = api.resolve(fish)
+        targets,matches = api.resolve(fish,extra)
         fish = {a: fish[a] for a in matches}
         stage = 'Ozon warehouse stock read'
         actual = api.stocks(matches,targets)
@@ -462,11 +501,11 @@ def main(live):
         vlad,sale,standard = legacy.extract_supplier_data(legacy.OZON_SUPPLIER_LOCATION, require_location=True)
         legacy.write_feed(vlad,sale,standard)
         # Validate candidate before any Ozon mutation or ledger update.
-        adjust_feed(fish,matches,actual,desired,current_prices,pending)
+        adjust_feed(fish,matches,actual,desired,current_prices,pending,extra)
         from build_kit_feed import write_feed as write_kit_feed
         write_kit_feed(legacy.extract_offers(),standard)
-        if live and new:
-            stage = 'record pending price list'
+        if live and (new or migrated):
+            stage = 'record pending price list or migration checkpoint'
             ledger.save(state)
         if pending:
             ready = not new and ready_to_apply(fish,desired,actual,current_prices,state,now)
