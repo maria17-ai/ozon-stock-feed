@@ -1,8 +1,8 @@
 {
-  "date": "2026-12-18",
-  "digest": "654787d2a865a6c58e8dc3a3e1cd081d0b07ef9db8fd4230b7a043229df579f5",
-  "extra_digest": "234e5cb54b2e85ee2b447e3ea68c0e36e8bde32a88b41448fa2b7b52c9ddba79",
-  "phase": "applied",
-  "staged_at": "2026-12-20T11:19:26.011551+00:00",
+  "date": "2026-12-25",
+  "digest": "3f491d5c8a41b5df0416995bdaaeb1de636974dd1944e2c1c88274aaabb64344",
+  "extra_digest": "fbfb6886f8a9dc3a557c55daa0510bfdac480a97c4e017833ebbed36b5b31392",
+  "phase": "pending",
+  "staged_at": "2026-12-25T19:54:25.021631+00:00",
   "version": 1
 }
