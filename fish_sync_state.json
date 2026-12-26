@@ -2,7 +2,7 @@
   "date": "2026-12-25",
   "digest": "3f491d5c8a41b5df0416995bdaaeb1de636974dd1944e2c1c88274aaabb64344",
   "extra_digest": "fbfb6886f8a9dc3a557c55daa0510bfdac480a97c4e017833ebbed36b5b31392",
-  "phase": "pending",
+  "phase": "applying",
   "staged_at": "2026-12-25T19:54:25.021631+00:00",
   "version": 1
 }
